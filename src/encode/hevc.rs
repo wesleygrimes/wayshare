@@ -125,6 +125,7 @@ impl SeqConfig {
     }
 
     /// Does the encoder need more padding than the 16x16 conversion blocks supply?
+    #[cfg(target_os = "linux")]
     pub(super) fn needs_padding(&self) -> bool {
         self.min_size.0 > self.width.next_multiple_of(16)
             || self.min_size.1 > self.height.next_multiple_of(16)
