@@ -8,7 +8,7 @@ FUNCTIONS="
   vaCreateSurfaces vaDestroyBuffer vaDestroyConfig vaDestroyContext
   vaDestroySurfaces vaEndPicture vaErrorStr vaExportSurfaceHandle
   vaGetConfigAttributes vaGetDisplayDRM vaInitialize vaMapBuffer
-  vaMaxNumEntrypoints vaQueryConfigEntrypoints vaRenderPicture vaSyncBuffer
+  vaMaxNumEntrypoints vaQueryConfigEntrypoints vaQuerySurfaceAttributes vaRenderPicture vaSyncBuffer
   vaSyncSurface vaTerminate vaUnmapBuffer
 "
 
@@ -62,10 +62,13 @@ args=()
 for f in $FUNCTIONS; do args+=(--allowlist-function "$f"); done
 for t in $TYPES; do args+=(--allowlist-type "$t"); done
 for v in $VARS; do args+=(--allowlist-var "$v"); done
-for e in VAProfile VAEntrypoint VABufferType VAConfigAttribType VASurfaceAttribType \
-         VAGenericValueType VAEncMiscParameterType; do
+for e in VAProfile VAEntrypoint VABufferType VAConfigAttribType \
+         VAEncMiscParameterType; do
   args+=(--rustified-enum "$e")
 done
+
+# Drivers may return surface attributes added after these headers.
+args+=(--newtype-enum VASurfaceAttribType --newtype-enum VAGenericValueType)
 
 header=$(mktemp --suffix=.h)
 trap 'rm -f "$header"' EXIT

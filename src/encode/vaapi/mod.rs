@@ -185,6 +185,29 @@ fn apply_hevc_caps(seq: &mut SeqConfig, features: u32, block_sizes: u32) {
     }
 }
 
+fn surface_minimum(attrs: &[VASurfaceAttrib]) -> (u32, u32) {
+    let mut size = (0, 0);
+    for attr in attrs {
+        if attr.flags & VA_SURFACE_ATTRIB_GETTABLE == 0
+            || attr.value.type_ != VAGenericValueType::VAGenericValueTypeInteger
+        {
+            continue;
+        }
+        let dim = match attr.type_ {
+            VASurfaceAttribType::VASurfaceAttribMinWidth => &mut size.0,
+            VASurfaceAttribType::VASurfaceAttribMinHeight => &mut size.1,
+            _ => continue,
+        };
+        // SAFETY: The value tag above selects the integer member of the union.
+        let value = unsafe { attr.value.value.i };
+        // The VA sequence fields must still fit in u16 after alignment.
+        if (1..=i32::from(u16::MAX) - 15).contains(&value) {
+            *dim = value as u32;
+        }
+    }
+    size
+}
+
 impl Drop for Display {
     fn drop(&mut self) {
         // SAFETY: `dpy` was initialised in `Display::open` and is terminated only here.
@@ -247,6 +270,7 @@ impl Session {
         let mut seq = SeqConfig {
             width: layout.width,
             height: layout.tile_height,
+            min_size: (0, 0),
             pic_rate: cfg.fps * TILE_COUNT as u32,
             color: cfg.color,
             cu_qp_delta: cfg.bitrate_bps.is_some(),
@@ -337,7 +361,6 @@ impl Session {
             imports: Vec::new(),
             display,
         };
-        let (cw, ch) = (s.seq.coded_width(), s.seq.coded_height());
         // SAFETY: `dpy` is live. Each pointer argument refers to a field or local of `s` whose
         // length matches the count passed, and the ids written into `s` are destroyed in
         // `Session::drop`, including on the early returns below.
@@ -353,6 +376,8 @@ impl Session {
                 ),
                 "va().vaCreateConfig(HEVC encode)",
             )?;
+            s.seq.min_size = s.encoder_minimum();
+            let (cw, ch) = (s.seq.coded_width(), s.seq.coded_height());
             check(
                 va().vaCreateSurfaces(
                     dpy,
@@ -434,13 +459,39 @@ impl Session {
             )?;
         }
         s.collector = Some(Collector::spawn(Dpy(dpy))?);
-        if cfg.skip_unchanged {
+        // The fused shader writes only the 16x16 blocks covering each strip.
+        // Use VPP when we need to extend the edges beyond those blocks.
+        if cfg.skip_unchanged && !s.seq.needs_padding() {
             match s.build_fused() {
                 Ok(f) => s.fused = Some(f),
                 Err(e) => tracing::warn!("fused diff+convert unavailable, using VPP: {e:#}"),
             }
         }
         Ok(s)
+    }
+
+    /// Some drivers enforce a minimum on each strip at context creation. If the driver
+    /// doesn't report one, keep the usual 16-pixel alignment and let it try the size.
+    fn encoder_minimum(&self) -> (u32, u32) {
+        let mut n = 0;
+        let config = self.enc_config;
+        // SAFETY: The session owns the live config. A null list queries the capacity,
+        // then libva writes at most that many attributes and returns the actual count.
+        unsafe {
+            if va().vaQuerySurfaceAttributes(self.dpy(), config, ptr::null_mut(), &mut n) != 0
+                || n == 0
+            {
+                return (0, 0);
+            }
+            // The tags are integer newtypes, and zero is valid for the union. A
+            // driver may leave the value of a write-only attribute untouched.
+            let mut attrs = vec![std::mem::zeroed::<VASurfaceAttrib>(); n as usize];
+            if va().vaQuerySurfaceAttributes(self.dpy(), config, attrs.as_mut_ptr(), &mut n) != 0 {
+                return (0, 0);
+            }
+            attrs.truncate(n as usize);
+            surface_minimum(&attrs)
+        }
     }
 
     fn dpy(&self) -> VADisplay {
@@ -464,18 +515,15 @@ impl Session {
         Ok(surface)
     }
 
-    /// Crops tile `t` out of `src` into its NV12 input surface (padding rows repeat the last row).
+    /// Crops tile `t` out of `src` into its NV12 input surface.
     fn convert(&self, src: VASurfaceID, t: usize, dst: VASurfaceID) -> Result<()> {
-        let l = &self.layout;
-        let (y, rows, w) = (l.tile_y(t), l.tile_rows(t), l.width);
-        self.vpp(src, rect(y, rows, w), dst, rect(0, rows, w))?;
-        if rows < l.tile_height {
-            self.vpp(
-                src,
-                rect(y + rows - 1, 1, w),
-                dst,
-                rect(rows, l.tile_height - rows, w),
-            )?;
+        let width = if self.seq.needs_padding() {
+            self.seq.coded_width()
+        } else {
+            self.layout.width
+        };
+        for (input, output) in strip_regions(self.layout, t, width, self.seq.coded_height()) {
+            self.vpp(src, input, dst, output)?;
         }
         Ok(())
     }
@@ -494,7 +542,10 @@ impl Session {
         p.surface_region = &src_rect;
         p.surface_color_standard = _VAProcColorStandardType_VAProcColorStandardSRGB;
         p.output_region = &dst_rect;
-        p.output_background_color = 0xff00_0000;
+        // Padding passes must preserve the pixels already written to the surface.
+        if !self.seq.needs_padding() || (dst_rect.x == 0 && dst_rect.y == 0) {
+            p.output_background_color = 0xff00_0000;
+        }
         p.output_color_standard = _VAProcColorStandardType_VAProcColorStandardBT709;
         p.input_color_properties.color_range = VA_SOURCE_RANGE_FULL as u8;
         p.output_color_properties.color_range = if self.cfg.color.full_range {
@@ -1145,6 +1196,7 @@ mod tests {
         SeqConfig {
             width: 2560,
             height: 368,
+            min_size: (0, 0),
             pic_rate: 240,
             color: super::super::ColorTags::default(),
             cu_qp_delta: true,
@@ -1153,6 +1205,84 @@ mod tests {
             transform_depth_inter: 4,
             transform_depth_intra: 4,
         }
+    }
+
+    #[test]
+    fn surface_minimum_uses_only_reported_integer_limits() {
+        let attr = |type_, i| VASurfaceAttrib {
+            type_,
+            flags: VA_SURFACE_ATTRIB_GETTABLE,
+            value: VAGenericValue {
+                type_: VAGenericValueType::VAGenericValueTypeInteger,
+                value: _VAGenericValue__bindgen_ty_1 { i },
+            },
+        };
+        let w = attr(VASurfaceAttribType::VASurfaceAttribMinWidth, 130);
+        let h = attr(VASurfaceAttribType::VASurfaceAttribMinHeight, 128);
+        let max = attr(VASurfaceAttribType::VASurfaceAttribMaxHeight, 4352);
+        assert_eq!(surface_minimum(&[h, w, max]), (130, 128));
+        assert_eq!(surface_minimum(&[h]), (0, 128));
+        assert_eq!(surface_minimum(&[]), (0, 0));
+
+        let mut invalid = h;
+        invalid.value.type_ = VAGenericValueType::VAGenericValueTypePointer;
+        assert_eq!(surface_minimum(&[invalid, attr(w.type_, -1)]), (0, 0));
+    }
+
+    #[test]
+    fn encoder_minimum_pads_coded_pictures_only() {
+        for (width, height, strip, coded, crop) in [
+            (640, 360, 96, (640, 128), Some((0, 16))),
+            (640, 448, 112, (640, 128), Some((0, 8))),
+            (640, 449, 128, (640, 128), None),
+            (640, 464, 128, (640, 128), None),
+            (128, 960, 240, (144, 240), Some((8, 0))),
+            (130, 960, 240, (144, 240), Some((7, 0))),
+            (448, 960, 240, (448, 240), None),
+            (1920, 1080, 272, (1920, 272), None),
+        ] {
+            let layout = TileLayout::new(width, height);
+            let mut seq = SeqConfig {
+                width: layout.width,
+                height: layout.tile_height,
+                ..test_sequence()
+            };
+            let original = seq.sps();
+            seq.min_size = (130, 128);
+            assert_eq!((seq.coded_width(), seq.coded_height()), coded);
+            assert_eq!(seq.conformance_window(), crop);
+            assert_eq!(
+                seq.needs_padding(),
+                coded != (width.next_multiple_of(16), strip)
+            );
+            assert_eq!(seq.sps() != original, seq.needs_padding());
+        }
+    }
+
+    #[test]
+    fn padding_repeats_the_last_visible_row_and_column() {
+        let bounds = |r: VARectangle| (r.x, r.y, r.width, r.height);
+        let regions = |w, h, cw| {
+            strip_regions(TileLayout::new(w, h), 3, cw, 128)
+                .map(|(src, dst)| (bounds(src), bounds(dst)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            regions(640, 360, 640),
+            [
+                ((0, 288, 640, 72), (0, 0, 640, 72)),
+                ((0, 359, 640, 1), (0, 72, 640, 56)),
+            ]
+        );
+        assert_eq!(
+            regions(128, 448, 144),
+            [
+                ((0, 336, 128, 112), (0, 0, 128, 112)),
+                ((0, 447, 128, 1), (0, 112, 128, 16)),
+                ((127, 336, 1, 112), (128, 0, 16, 112)),
+                ((127, 447, 1, 1), (128, 112, 16, 16)),
+            ]
+        );
     }
 
     #[test]
@@ -1555,13 +1685,33 @@ unsafe fn copy_coded_segments(mut seg: *const VACodedBufferSegment) -> Result<Ve
 /// DRM_FORMAT_MOD_INVALID: the layout is implied by the buffer, not described by a modifier.
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
-fn rect(y: u32, height: u32, width: u32) -> VARectangle {
-    VARectangle {
-        x: 0,
+/// Chroma interpolation can sample across the crop boundary. Extend the strip's
+/// edges through the padding so unfilled pixels don't tint the last row green.
+fn strip_regions(
+    layout: TileLayout,
+    tile: usize,
+    width: u32,
+    height: u32,
+) -> impl Iterator<Item = (VARectangle, VARectangle)> {
+    let rect = |x, y, w, h| VARectangle {
+        x: x as i16,
         y: y as i16,
-        width: width as u16,
-        height: height as u16,
-    }
+        width: w as u16,
+        height: h as u16,
+    };
+    // Very short displays can end before the last strip starts.
+    let y = layout.tile_y(tile).min(layout.height - 1);
+    let h = layout.tile_rows(tile).max(1);
+    let w = layout.width;
+    let (right, bottom) = (width - w, height - h);
+    [
+        (rect(0, y, w, h), rect(0, 0, w, h)),
+        (rect(0, y + h - 1, w, 1), rect(0, h, w, bottom)),
+        (rect(w - 1, y, 1, h), rect(w, 0, right, h)),
+        (rect(w - 1, y + h - 1, 1, 1), rect(w, h, right, bottom)),
+    ]
+    .into_iter()
+    .filter(|(_, dst)| dst.width != 0 && dst.height != 0)
 }
 
 static VA: OnceLock<Result<Va, String>> = OnceLock::new();

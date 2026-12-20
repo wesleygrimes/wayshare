@@ -740,14 +740,15 @@ pub type VAGenericID = ::core::ffi::c_uint;
 pub type VAConfigID = VAGenericID;
 pub type VAContextID = VAGenericID;
 pub type VASurfaceID = VAGenericID;
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum VAGenericValueType {
-    VAGenericValueTypeInteger = 1,
-    VAGenericValueTypeFloat = 2,
-    VAGenericValueTypePointer = 3,
-    VAGenericValueTypeFunc = 4,
+impl VAGenericValueType {
+    pub const VAGenericValueTypeInteger: VAGenericValueType = VAGenericValueType(1);
+    pub const VAGenericValueTypeFloat: VAGenericValueType = VAGenericValueType(2);
+    pub const VAGenericValueTypePointer: VAGenericValueType = VAGenericValueType(3);
+    pub const VAGenericValueTypeFunc: VAGenericValueType = VAGenericValueType(4);
 }
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct VAGenericValueType(pub ::core::ffi::c_uint);
 pub type VAGenericFunc = ::core::option::Option<unsafe extern "C" fn()>;
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -764,22 +765,23 @@ pub union _VAGenericValue__bindgen_ty_1 {
     pub fn_: VAGenericFunc,
 }
 pub type VAGenericValue = _VAGenericValue;
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum VASurfaceAttribType {
-    VASurfaceAttribNone = 0,
-    VASurfaceAttribPixelFormat = 1,
-    VASurfaceAttribMinWidth = 2,
-    VASurfaceAttribMaxWidth = 3,
-    VASurfaceAttribMinHeight = 4,
-    VASurfaceAttribMaxHeight = 5,
-    VASurfaceAttribMemoryType = 6,
-    VASurfaceAttribExternalBufferDescriptor = 7,
-    VASurfaceAttribUsageHint = 8,
-    VASurfaceAttribDRMFormatModifiers = 9,
-    VASurfaceAttribAlignmentSize = 10,
-    VASurfaceAttribCount = 11,
+impl VASurfaceAttribType {
+    pub const VASurfaceAttribNone: VASurfaceAttribType = VASurfaceAttribType(0);
+    pub const VASurfaceAttribPixelFormat: VASurfaceAttribType = VASurfaceAttribType(1);
+    pub const VASurfaceAttribMinWidth: VASurfaceAttribType = VASurfaceAttribType(2);
+    pub const VASurfaceAttribMaxWidth: VASurfaceAttribType = VASurfaceAttribType(3);
+    pub const VASurfaceAttribMinHeight: VASurfaceAttribType = VASurfaceAttribType(4);
+    pub const VASurfaceAttribMaxHeight: VASurfaceAttribType = VASurfaceAttribType(5);
+    pub const VASurfaceAttribMemoryType: VASurfaceAttribType = VASurfaceAttribType(6);
+    pub const VASurfaceAttribExternalBufferDescriptor: VASurfaceAttribType = VASurfaceAttribType(7);
+    pub const VASurfaceAttribUsageHint: VASurfaceAttribType = VASurfaceAttribType(8);
+    pub const VASurfaceAttribDRMFormatModifiers: VASurfaceAttribType = VASurfaceAttribType(9);
+    pub const VASurfaceAttribAlignmentSize: VASurfaceAttribType = VASurfaceAttribType(10);
+    pub const VASurfaceAttribCount: VASurfaceAttribType = VASurfaceAttribType(11);
 }
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct VASurfaceAttribType(pub ::core::ffi::c_uint);
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct _VASurfaceAttrib {
@@ -6833,6 +6835,12 @@ pub struct Va {
         config_id: *mut VAConfigID,
     ) -> VAStatus,
     pub vaDestroyConfig: unsafe extern "C" fn(dpy: VADisplay, config_id: VAConfigID) -> VAStatus,
+    pub vaQuerySurfaceAttributes: unsafe extern "C" fn(
+        dpy: VADisplay,
+        config: VAConfigID,
+        attrib_list: *mut VASurfaceAttrib,
+        num_attribs: *mut ::core::ffi::c_uint,
+    ) -> VAStatus,
     pub vaCreateSurfaces: unsafe extern "C" fn(
         dpy: VADisplay,
         format: ::core::ffi::c_uint,
@@ -6944,6 +6952,9 @@ impl Va {
         let vaGetConfigAttributes = __library.get(b"vaGetConfigAttributes\0").map(|sym| *sym)?;
         let vaCreateConfig = __library.get(b"vaCreateConfig\0").map(|sym| *sym)?;
         let vaDestroyConfig = __library.get(b"vaDestroyConfig\0").map(|sym| *sym)?;
+        let vaQuerySurfaceAttributes = __library
+            .get(b"vaQuerySurfaceAttributes\0")
+            .map(|sym| *sym)?;
         let vaCreateSurfaces = __library.get(b"vaCreateSurfaces\0").map(|sym| *sym)?;
         let vaDestroySurfaces = __library.get(b"vaDestroySurfaces\0").map(|sym| *sym)?;
         let vaCreateContext = __library.get(b"vaCreateContext\0").map(|sym| *sym)?;
@@ -6972,6 +6983,7 @@ impl Va {
             vaGetConfigAttributes,
             vaCreateConfig,
             vaDestroyConfig,
+            vaQuerySurfaceAttributes,
             vaCreateSurfaces,
             vaDestroySurfaces,
             vaCreateContext,
@@ -7048,6 +7060,15 @@ impl Va {
     }
     pub unsafe fn vaDestroyConfig(&self, dpy: VADisplay, config_id: VAConfigID) -> VAStatus {
         (self.vaDestroyConfig)(dpy, config_id)
+    }
+    pub unsafe fn vaQuerySurfaceAttributes(
+        &self,
+        dpy: VADisplay,
+        config: VAConfigID,
+        attrib_list: *mut VASurfaceAttrib,
+        num_attribs: *mut ::core::ffi::c_uint,
+    ) -> VAStatus {
+        (self.vaQuerySurfaceAttributes)(dpy, config, attrib_list, num_attribs)
     }
     pub unsafe fn vaCreateSurfaces(
         &self,
