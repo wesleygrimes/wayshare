@@ -1,19 +1,23 @@
 //! The High Performance media pipeline: capture, encode, packetize, SRTP, and RTCP handling.
 
+mod history;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use tracing::{debug, info, warn};
 
+use self::history::History;
 use super::RENDER_NODE;
 use crate::capture::{Capturer, monotonic_now};
-use crate::encode::{EncoderBackend, EncoderConfig, VideoEncoder};
+use crate::encode::{EncoderBackend, EncoderConfig, TILE_COUNT, VideoEncoder};
 use crate::hp::packetizer::{Packetizer, PacketizerConfig, rtp_timestamp};
 use crate::hp::ratecontrol::{RateConfig, RateController, RateFeedback};
-use crate::hp::rtcp::{self, RtcpEvent};
+use crate::hp::rtcp::{self, Nack, RtcpEvent};
 use crate::hp::srtp::{self, SrtpContext};
 use crate::rfb::media::KEY_LEN;
 
@@ -64,6 +68,8 @@ struct Stats {
 }
 
 struct RtcpFeedback {
+    media_ssrc: u32,
+    nack_tx: SyncSender<Nack>,
     rx: SrtpContext,
     last_received: Option<Instant>,
     received: u64,
@@ -76,8 +82,11 @@ struct RtcpFeedback {
 }
 
 impl RtcpFeedback {
-    fn new(key: &[u8; KEY_LEN]) -> Self {
-        Self {
+    fn new(key: &[u8; KEY_LEN], media_ssrc: u32) -> (Self, Receiver<Nack>) {
+        let (nack_tx, nacks) = std::sync::mpsc::sync_channel(MAX_RTCP_BATCH);
+        let feedback = Self {
+            media_ssrc,
+            nack_tx,
             rx: SrtpContext::new(key),
             last_received: None,
             received: 0,
@@ -87,7 +96,8 @@ impl RtcpFeedback {
             malformed: 0,
             recv_errors: 0,
             last_recv_error: None,
-        }
+        };
+        (feedback, nacks)
     }
 
     fn accept(&mut self, mut pkt: Vec<u8>, now: Instant) -> Vec<RtcpEvent> {
@@ -130,14 +140,25 @@ impl RtcpFeedback {
         let mut buf = [0u8; 2048];
         // A continuously readable socket must leave time for capture, timeout and stop checks.
         for _ in 0..MAX_RTCP_BATCH {
-            match sock.recv(&mut buf) {
-                Ok(n) => events.extend(self.accept(buf[..n].to_vec(), Instant::now())),
+            let n = match sock.recv(&mut buf) {
+                Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     self.recv_errors += 1;
                     self.last_recv_error = Some(e.kind());
                     break;
+                }
+            };
+            for ev in self.accept(buf[..n].to_vec(), Instant::now()) {
+                if let RtcpEvent::Nack(nack) = ev {
+                    // Discard unknown sources before expanding masks. A full
+                    // repair queue must never block capture or other feedback.
+                    if nack.media_ssrc.wrapping_sub(self.media_ssrc) < TILE_COUNT as u32 {
+                        let _ = self.nack_tx.try_send(nack);
+                    }
+                } else {
+                    events.push(ev);
                 }
             }
         }
@@ -169,6 +190,7 @@ impl RtcpFeedback {
 struct SendStats {
     frames_window: u64,
     bytes_window: u64,
+    resent_bytes: u64,
     send_errors: u64,
     present_to_sent_ms: Vec<f64>,
     diff_ms: Vec<f64>,
@@ -185,6 +207,8 @@ fn pct(v: &mut [f64], q: f64) -> Option<f64> {
 }
 
 struct Sender {
+    history: History,
+    nacks: Receiver<Nack>,
     sock: UdpSocket,
     pk: Packetizer,
     tx: SrtpContext,
@@ -204,10 +228,21 @@ struct Sender {
 impl Sender {
     /// Packetizes, encrypts and sends coded frames as the encoder finishes them, so the next
     /// frame's capture and submission never wait on the network path.
-    fn run(mut self, frames: std::sync::mpsc::Receiver<Result<crate::encode::EncodedFrame>>) {
+    fn run(mut self, frames: Receiver<Result<crate::encode::EncodedFrame>>) {
+        let mut last_frame = None;
         loop {
-            match frames.recv_timeout(Duration::from_millis(100)) {
-                Ok(Ok(out)) => self.send_frame(out),
+            // Poll for repairs only while a recent frame could still be requested.
+            let wait = if last_frame.is_some_and(|t: Instant| t.elapsed() <= history::MAX_AGE) {
+                10
+            } else {
+                100
+            };
+            match frames.recv_timeout(Duration::from_millis(wait)) {
+                Ok(Ok(out)) => {
+                    let now = Instant::now();
+                    last_frame = Some(now);
+                    self.send_frame(out, now);
+                }
                 Ok(Err(e)) => {
                     self.stats.lock().unwrap().failed = Some(format!("{e:#}"));
                     return;
@@ -215,6 +250,7 @@ impl Sender {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }
+            self.resend();
             if self.last_sr.elapsed() >= Duration::from_secs(1) {
                 let mut sr = rtcp::sender_report(
                     self.ssrc,
@@ -232,8 +268,33 @@ impl Sender {
         }
     }
 
-    fn send_frame(&mut self, out: crate::encode::EncodedFrame) {
-        let t0 = Instant::now();
+    fn resend(&mut self) {
+        let mut bytes = 0;
+        let mut errors = 0;
+        for nack in self.nacks.try_iter().take(MAX_RTCP_BATCH) {
+            let now = Instant::now();
+            for seq in nack.sequences() {
+                let Some(pkt) = self.history.take(nack.media_ssrc, seq, now) else {
+                    continue;
+                };
+                if self.sock.send(&pkt).is_err() {
+                    errors += 1;
+                    continue;
+                }
+                self.packets = self.packets.wrapping_add(1);
+                self.octets = self.octets.wrapping_add(pkt.len() as u32);
+                bytes += pkt.len() as u64;
+            }
+        }
+        if bytes > 0 || errors > 0 {
+            let mut st = self.stats.lock().unwrap();
+            st.bytes_window += bytes;
+            st.resent_bytes += bytes;
+            st.send_errors += errors;
+        }
+    }
+
+    fn send_frame(&mut self, out: crate::encode::EncodedFrame, t0: Instant) {
         let mut tiles: Vec<Option<&[u8]>> = vec![None; self.tiles];
         for t in &out.tiles {
             if let Some(slot) = tiles.get_mut(t.index as usize) {
@@ -260,6 +321,8 @@ impl Sender {
                         "HP video send failed: {e}"
                     );
                 }
+            } else {
+                self.history.remember(pkt, t0);
             }
         });
         let now = monotonic_now();
@@ -354,12 +417,12 @@ pub(super) fn run_media(p: MediaParams, stop: &AtomicBool) -> Result<MediaEnd> {
     let mut rc = RateController::new(rate_cfg);
     enc.set_bitrate(rc.target_bps() as u64);
     ensure!(
-        u32::from(p.tiles) == crate::encode::TILE_COUNT as u32,
+        u32::from(p.tiles) == TILE_COUNT as u32,
         "answer has {} tiles, encoder produces {}",
         p.tiles,
-        crate::encode::TILE_COUNT
+        TILE_COUNT
     );
-    let mut rx = RtcpFeedback::new(&p.recv_key);
+    let (mut rx, nacks) = RtcpFeedback::new(&p.recv_key, p.ssrc);
     info!(width = w, height = h, layout = ?enc.layout(), "HP encoder ready");
 
     let start = Instant::now();
@@ -367,6 +430,8 @@ pub(super) fn run_media(p: MediaParams, stop: &AtomicBool) -> Result<MediaEnd> {
     let (frame_tx, frame_rx) = std::sync::mpsc::channel();
     enc.set_output(frame_tx.clone());
     let sender = Sender {
+        history: History::new(p.ssrc),
+        nacks,
         sock: sock.try_clone()?,
         pk: Packetizer::new(PacketizerConfig::new(
             p.ssrc,
@@ -518,6 +583,7 @@ fn media_loop(
                 bwe_mbps = ?stats.feedback.as_ref().map(|f| f.bwe_bps as f64 / 1e6),
                 owrd_ms = ?stats.feedback.as_ref().map(|f| (f.owrd * 1000.0).round()),
                 other_rtcp = stats.other_rtcp,
+                resent_bytes = st.resent_bytes,
                 send_errors = st.send_errors,
                 present_to_sent_p50_ms = ?pct(&mut st.present_to_sent_ms, 0.5),
                 present_to_sent_p95_ms = ?pct(&mut st.present_to_sent_ms, 0.95),
@@ -624,7 +690,7 @@ mod tests {
     fn rtcp_feedback_deadlines_and_recovery() {
         let key = [7; KEY_LEN];
         let mut tx = SrtpContext::new(&key);
-        let mut rx = RtcpFeedback::new(&key);
+        let (mut rx, _) = RtcpFeedback::new(&key, 7);
         let start = Instant::now();
         let tick = Duration::from_millis(1);
         assert!(rx.check_timeout(start, start + FIRST_RTCP_TIMEOUT).is_ok());
@@ -665,7 +731,7 @@ mod tests {
         let start = Instant::now();
         for established in [false, true] {
             let mut tx = SrtpContext::new(&key);
-            let mut rx = RtcpFeedback::new(&key);
+            let (mut rx, _) = RtcpFeedback::new(&key, 7);
             let first = start + Duration::from_secs(1);
             if established {
                 rx.accept(protected_report(&mut tx, false), first);
@@ -688,7 +754,7 @@ mod tests {
     fn rtcp_feedback_unknown_packet_type_still_counts_as_liveness() {
         let key = [7; KEY_LEN];
         let mut tx = SrtpContext::new(&key);
-        let mut rx = RtcpFeedback::new(&key);
+        let (mut rx, _) = RtcpFeedback::new(&key, 7);
         let start = Instant::now();
         let now = start + FIRST_RTCP_TIMEOUT;
         let mut pkt = vec![0x80, 210, 0, 1, 0, 0, 0, 7];
@@ -705,7 +771,7 @@ mod tests {
     fn rtcp_feedback_compound_packet_must_parse_in_full() {
         let key = [7; KEY_LEN];
         let mut tx = SrtpContext::new(&key);
-        let mut rx = RtcpFeedback::new(&key);
+        let (mut rx, _) = RtcpFeedback::new(&key, 7);
         let start = Instant::now();
         let mut compound = vec![0x80, rtcp::PT_RR, 0, 1, 0, 0, 0, 7];
         compound.extend_from_slice(&[0x81, rtcp::PT_SDES, 0, 2, 0, 0, 0, 7, 1, 1, b'x', 0]);
@@ -732,6 +798,81 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_nack_resends_only_the_requested_tile_once() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let viewer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect(viewer.local_addr().unwrap()).unwrap();
+        viewer.connect(sock.local_addr().unwrap()).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        viewer.set_nonblocking(true).unwrap();
+        let key = [7; KEY_LEN];
+        let (mut rx, nacks) = RtcpFeedback::new(&key, 7);
+        let now = Instant::now();
+        let mut sender = Sender {
+            history: History::new(7),
+            nacks,
+            sock: sock.try_clone().unwrap(),
+            pk: Packetizer::new(PacketizerConfig::new(7, 100, 4, (640, 480))),
+            tx: SrtpContext::new(&[3; KEY_LEN]),
+            ssrc: 7,
+            remote_ssrc: 1,
+            tiles: 4,
+            start: now,
+            ts_offset: 0,
+            packets: 0,
+            octets: 0,
+            rtp_ts: 0,
+            last_sr: now,
+            stats: Arc::default(),
+            send_errors_logged: 0,
+        };
+        let mut data = vec![1; 32000];
+        data[..5].copy_from_slice(&[0, 0, 1, 2, 1]);
+        sender.send_frame(
+            crate::encode::EncodedFrame {
+                seq: 0,
+                tiles: vec![crate::encode::EncodedTile {
+                    index: 1,
+                    keyframe: false,
+                    data,
+                }],
+                changed_tiles: [false, true, false, false],
+                timings: Default::default(),
+                presented: None,
+                frame_size: (640, 480),
+            },
+            now,
+        );
+        let mut buf = [0; 1500];
+        let len = viewer.recv(&mut buf).unwrap();
+        let original = buf[..len].to_vec();
+        while viewer.recv(&mut buf).is_ok() {}
+        let (packets, octets) = (sender.packets, sender.octets);
+        let mut tx = SrtpContext::new(&key);
+        for media in [12, 7, 8, 8] {
+            let mut pkt = vec![0x81, rtcp::PT_RTPFB, 0, 3, 0, 0, 0, 1, 0, 0, 0, media];
+            pkt.extend_from_slice(&original[2..4]);
+            pkt.extend_from_slice(&[0, 0]);
+            tx.protect_rtcp(&mut pkt).unwrap();
+            viewer.send(&pkt).unwrap();
+        }
+        assert!(rx.drain(&sock).is_empty());
+        sender.resend();
+        let n = viewer.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], original);
+        assert_eq!(
+            viewer.recv(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(sender.packets, packets + 1);
+        assert_eq!(sender.octets, octets + n as u32);
+        let stats = sender.stats.lock().unwrap();
+        assert_eq!(stats.resent_bytes, n as u64);
+        assert_eq!(stats.bytes_window, u64::from(sender.octets));
+        assert_eq!(stats.frames_window, 1);
+    }
+
+    #[test]
     fn rtcp_feedback_drains_only_one_batch() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let viewer = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -740,7 +881,7 @@ mod tests {
         sock.set_nonblocking(true).unwrap();
         let key = [7; KEY_LEN];
         let mut tx = SrtpContext::new(&key);
-        let mut rx = RtcpFeedback::new(&key);
+        let (mut rx, _) = RtcpFeedback::new(&key, 7);
         for _ in 0..=MAX_RTCP_BATCH {
             viewer.send(&protected_report(&mut tx, false)).unwrap();
         }
