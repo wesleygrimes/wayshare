@@ -102,6 +102,8 @@ pub struct SeqConfig {
     /// Visible picture (strip) size.
     pub width: u32,
     pub height: u32,
+    /// Minimum coded picture size. The SPS crops any padding back to the visible strip.
+    pub min_size: (u32, u32),
     /// Pictures per second (frame rate x tiles).
     pub pic_rate: u32,
     pub color: ColorTags,
@@ -115,11 +117,17 @@ pub struct SeqConfig {
 
 impl SeqConfig {
     pub fn coded_width(&self) -> u32 {
-        self.width.next_multiple_of(16)
+        self.width.max(self.min_size.0).next_multiple_of(16)
     }
 
     pub fn coded_height(&self) -> u32 {
-        self.height.next_multiple_of(16)
+        self.height.max(self.min_size.1).next_multiple_of(16)
+    }
+
+    /// Does the encoder need more padding than the 16x16 conversion blocks supply?
+    pub(super) fn needs_padding(&self) -> bool {
+        self.min_size.0 > self.width.next_multiple_of(16)
+            || self.min_size.1 > self.height.next_multiple_of(16)
     }
 
     pub fn ctus(&self) -> u32 {
@@ -197,6 +205,13 @@ impl SeqConfig {
         nal(NAL_VPS, &w.into_bytes())
     }
 
+    /// Right and bottom offsets in 4:2:0 chroma samples.
+    pub(super) fn conformance_window(&self) -> Option<(u32, u32)> {
+        let right = self.coded_width() - self.width;
+        let bottom = self.coded_height() - self.height;
+        (right > 0 || bottom > 0).then_some((right / 2, bottom / 2))
+    }
+
     pub fn sps(&self) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.u(4, 0); // sps_video_parameter_set_id
@@ -207,16 +222,13 @@ impl SeqConfig {
         w.ue(1); // chroma_format_idc 4:2:0
         w.ue(self.coded_width());
         w.ue(self.coded_height());
-        let (crop_r, crop_b) = (
-            self.coded_width() - self.width,
-            self.coded_height() - self.height,
-        );
-        w.flag(crop_r > 0 || crop_b > 0);
-        if crop_r > 0 || crop_b > 0 {
+        let crop = self.conformance_window();
+        w.flag(crop.is_some());
+        if let Some((right, bottom)) = crop {
             w.ue(0);
-            w.ue(crop_r / 2);
+            w.ue(right);
             w.ue(0);
-            w.ue(crop_b / 2);
+            w.ue(bottom);
         }
         w.ue(0); // bit_depth_luma_minus8
         w.ue(0); // bit_depth_chroma_minus8
@@ -417,6 +429,7 @@ mod tests {
         let c = |w, h, r| SeqConfig {
             width: w,
             height: h,
+            min_size: (0, 0),
             pic_rate: r,
             color: ColorTags::default(),
             cu_qp_delta: true,
