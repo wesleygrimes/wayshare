@@ -1,4 +1,4 @@
-//! RTCP for the HP video stream: our SR+SDES, and receiver feedback (RR, DON acks, RCTL, FIR).
+//! RTCP for the HP video stream: our SR+SDES, and receiver feedback (RR, DON acks, RCTL, FIR, NACK).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,7 +10,9 @@ pub const PT_RR: u8 = 201;
 pub const PT_SDES: u8 = 202;
 pub const PT_BYE: u8 = 203;
 pub const PT_APP: u8 = 204;
+pub const PT_RTPFB: u8 = 205;
 pub const PT_PSFB: u8 = 206;
+const RTPFB_NACK: u8 = 1;
 const PSFB_PLI: u8 = 1;
 const PSFB_FIR: u8 = 4;
 pub const APP_DON_ACK: [u8; 4] = [0, 0, 0, 5];
@@ -25,6 +27,25 @@ pub struct ReportBlock {
     pub jitter: u32,
     pub last_sr: u32,
     pub delay_since_last_sr: u32,
+}
+
+/// Generic NACK (RFC 4585 §6.2.1). Keep the masks compact until the sender checks the SSRC.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Nack {
+    pub media_ssrc: u32,
+    entries: Vec<(u16, u16)>,
+}
+
+impl Nack {
+    pub fn sequences(&self) -> impl Iterator<Item = u16> {
+        self.entries.iter().flat_map(|&(pid, blp)| {
+            std::iter::once(pid).chain(
+                (0..16)
+                    .filter(move |bit| blp & (1 << bit) != 0)
+                    .map(move |bit| pid.wrapping_add(bit + 1)),
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +84,7 @@ pub enum RtcpEvent {
     KeyframeRequest {
         ssrc: u32,
     },
+    Nack(Nack),
     Sdes,
     Bye {
         ssrcs: Vec<u32>,
@@ -141,6 +163,30 @@ pub fn parse(buf: &[u8]) -> Result<Vec<RtcpEvent>> {
                 }
             }
             PT_FIR if len >= 8 => RtcpEvent::KeyframeRequest { ssrc },
+            PT_RTPFB if count == RTPFB_NACK => {
+                let padding = if p[0] & 0x20 != 0 {
+                    let n = usize::from(p[len - 1]);
+                    ensure!(
+                        o + len == buf.len() && n > 0 && n.is_multiple_of(4),
+                        "bad NACK padding"
+                    );
+                    n
+                } else {
+                    0
+                };
+                ensure!(len >= 16 + padding, "missing NACK entry");
+                RtcpEvent::Nack(Nack {
+                    media_ssrc: be32(p, 8),
+                    entries: p[12..len - padding]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&[a, b, c, d]| {
+                            (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]))
+                        })
+                        .collect(),
+                })
+            }
             PT_PSFB if len >= 12 && matches!(count, PSFB_PLI | PSFB_FIR) => {
                 RtcpEvent::KeyframeRequest { ssrc }
             }
@@ -236,6 +282,34 @@ mod tests {
             matches!(&ev[0], RtcpEvent::SenderReport { ssrc: 0xc6df153e, packets: 0x55, blocks, .. } if blocks[0].ssrc == 0xe8ed5b06)
         );
         assert_eq!(ev[1], RtcpEvent::Sdes);
+    }
+
+    #[test]
+    fn nack_masks_wrap_and_exclude_padding() {
+        let pkt = hex("80c9000100000007a1cd00050000000712345678ffff8001002a000000000004");
+        let events = parse(&pkt).unwrap();
+        let RtcpEvent::Nack(nack) = &events[1] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(nack.media_ssrc, 0x12345678);
+        assert_eq!(nack.sequences().collect::<Vec<_>>(), [65535, 0, 15, 42]);
+    }
+
+    #[test]
+    fn malformed_nack_rejects_the_compound_packet() {
+        for bad in [
+            "81cd00020000000712345678",                 // no entries
+            "81cd000300000007123456780001",             // truncated entry
+            "a1cd0003000000071234567800010004",         // only padding
+            "a1cd000400000007123456780001000000000003", // partial word
+            "a1cd000400000007123456780001000000000000", // empty padding
+        ] {
+            let mut pkt = hex("80c9000100000007");
+            pkt.extend(hex(bad));
+            assert!(parse(&pkt).is_err(), "{bad}");
+        }
+        let other = hex("82cd0003000000071234567800010000");
+        assert!(matches!(parse(&other).unwrap()[0], RtcpEvent::Other { .. }));
     }
 
     #[test]
