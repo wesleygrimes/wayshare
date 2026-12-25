@@ -3,6 +3,8 @@
 pub mod apple;
 pub mod exclusive;
 pub mod hyprland;
+#[cfg(target_os = "linux")]
+pub mod power;
 
 use anyhow::Result;
 

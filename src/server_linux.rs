@@ -63,8 +63,21 @@ impl FrameSource for CaptureFrames {
     }
 }
 
+/// A sleeping monitor produces no frames, so capture would time out waiting for the first.
+fn wake_output(output: Option<&str>) {
+    let Some(output) = output else { return };
+    match crate::display::power::wake(output) {
+        Ok(true) => info!(output, "display was asleep; turned it on"),
+        Ok(false) => {}
+        Err(e) => warn!(output, "checking whether the display is asleep: {e:#}"),
+    }
+}
+
+/// Turns the output on if it is asleep, so only call the factory at startup or for a viewer
+/// that has logged in.
 pub fn capture_factory(output: Option<String>) -> FrameSourceFactory {
     Arc::new(move || {
+        wake_output(output.as_deref());
         let src = CaptureSource::new(output.as_deref())?;
         info!(size = ?src.size(), output = ?output, "capturing for Standard mode");
         Ok(Box::new(CaptureFrames(src)) as Box<dyn FrameSource>)
