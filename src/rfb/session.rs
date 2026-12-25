@@ -45,25 +45,34 @@ pub async fn run(mut stream: TcpStream, cfg: Arc<Config>, id: SessionId) -> Resu
     stream.set_nodelay(true)?;
     set_keepalive(&stream);
     let peer = stream.peer_addr()?;
-    let source = blocking(|| (cfg.frame_source)()).context("creating frame source")?;
-    let (w, h) = source.size();
     let cmds = cfg.server_cmds(canonical_ip(peer.ip()));
 
-    let handshake = handshake::run(
-        &mut stream,
-        &cfg.auth,
-        w,
-        h,
-        &PixelFormat::NATIVE,
-        &cfg.name,
-        &cmds,
-    );
-    let Some(hs) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+    let handshake = async {
+        let Some(hs) = handshake::authenticate(&mut stream, &cfg.auth).await? else {
+            return Ok(None);
+        };
+        // Creating the source can turn the display on, which only a logged-in viewer may do.
+        let source = blocking(|| (cfg.frame_source)()).context("creating frame source")?;
+        let (w, h) = source.size();
+        handshake::initialize(
+            &mut stream,
+            &hs,
+            w,
+            h,
+            &PixelFormat::NATIVE,
+            &cfg.name,
+            &cmds,
+        )
+        .await?;
+        anyhow::Ok(Some((hs, source)))
+    };
+    let Some((hs, source)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
         .await
         .map_err(|_| anyhow!("handshake timed out after {HANDSHAKE_TIMEOUT:?}"))??
     else {
         return Ok(());
     };
+    let (w, h) = source.size();
     info!(user = %hs.username, flags = format_args!("{:#04x}", hs.client_flags), ?cmds, "session started");
 
     let (rd, wr) = stream.into_split();
@@ -100,6 +109,7 @@ pub async fn run(mut stream: TcpStream, cfg: Arc<Config>, id: SessionId) -> Resu
         encoder: Encoder::default(),
         pending: None,
         auto: None,
+        unsent: Vec::new(),
         fb_size: (w, h),
         cursor_ids: HashMap::new(),
         next_cursor_id: pseudo::FIRST_CURSOR_ID,
@@ -240,6 +250,8 @@ struct Session {
     encoder: Encoder,
     pending: Option<Rect>,
     auto: Option<Rect>,
+    /// Captured changes the viewer hasn't been sent, because it had no request outstanding.
+    unsent: Vec<Rect>,
     fb_size: (u16, u16),
     cursor_ids: HashMap<u64, u32>,
     next_cursor_id: u32,
@@ -294,6 +306,9 @@ impl Session {
                     self.pending = Some(rect);
                 } else {
                     self.pending = None;
+                    if rect == (0, 0, self.fb_size.0, self.fb_size.1) {
+                        self.unsent.clear();
+                    }
                     self.send_frame(&[rect]).await?;
                 }
             }
@@ -490,12 +505,20 @@ impl Session {
                 .await?;
             debug!(len = text.len(), "sent ServerCutText");
         }
-        if changed && (self.pending.is_some() || self.auto.is_some()) {
-            self.pending = None;
-            let rects = damage_rects(self.source.damage(), self.fb_size);
-            if !rects.is_empty() {
-                self.send_frame(&rects).await?;
+        if changed {
+            let behind = !self.unsent.is_empty();
+            self.unsent.extend(self.source.damage());
+            self.unsent = damage_rects(std::mem::take(&mut self.unsent), self.fb_size);
+            if behind {
+                // Changes to the same area would otherwise pile up and be sent repeatedly.
+                self.unsent = bounding_box(&self.unsent).into_iter().collect();
             }
+        }
+        let requested = self.pending.is_some() || self.auto.is_some();
+        if requested && !self.media_active && !self.unsent.is_empty() {
+            self.pending = None;
+            let rects = std::mem::take(&mut self.unsent);
+            self.send_frame(&rects).await?;
         }
         Ok(())
     }
@@ -915,11 +938,16 @@ fn damage_rects(damage: Vec<Rect>, (fw, fh): (u16, u16)) -> Vec<Rect> {
     if clipped.len() <= MAX_RECTS {
         return clipped;
     }
-    let x0 = clipped.iter().map(|r| r.0).min().unwrap();
-    let y0 = clipped.iter().map(|r| r.1).min().unwrap();
-    let x1 = clipped.iter().map(|r| r.0 + r.2).max().unwrap();
-    let y1 = clipped.iter().map(|r| r.1 + r.3).max().unwrap();
-    vec![(x0, y0, x1 - x0, y1 - y0)]
+    bounding_box(&clipped).into_iter().collect()
+}
+
+/// `None` for no rects. They must already fit the framebuffer.
+fn bounding_box(rects: &[Rect]) -> Option<Rect> {
+    let x0 = rects.iter().map(|r| r.0).min()?;
+    let y0 = rects.iter().map(|r| r.1).min()?;
+    let x1 = rects.iter().map(|r| r.0 + r.2).max()?;
+    let y1 = rects.iter().map(|r| r.1 + r.3).max()?;
+    Some((x0, y0, x1 - x0, y1 - y0))
 }
 
 fn clamp((x, y, w, h): Rect, (fw, fh): (u16, u16)) -> Rect {
@@ -1179,6 +1207,7 @@ mod tests {
     use crate::rfb::media::{MediaAnswer, MediaPorts, MediaStreamConfig};
     use crate::rfb::{AuthConfig, DisplayControl, handshake::tests::drive_client};
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -1268,12 +1297,15 @@ mod tests {
     }
 
     /// Runs one session on loopback; returns the client positioned after ServerInit.
-    async fn start(cfg: Config) -> Result<(TcpStream, tokio::task::JoinHandle<Result<()>>)> {
+    async fn start(
+        cfg: impl Into<Arc<Config>>,
+    ) -> Result<(TcpStream, tokio::task::JoinHandle<Result<()>>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
+        let cfg = cfg.into();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            run(stream, Arc::new(cfg), 7).await
+            run(stream, cfg, 7).await
         });
         let mut client = TcpStream::connect(addr).await?;
         assert_eq!(drive_client(&mut client, "wes", "pw").await?, 0);
@@ -1345,6 +1377,53 @@ mod tests {
             .unwrap()
             .unwrap();
         b
+    }
+
+    /// Changes once, like a display that finished fading in.
+    struct ChangesOnce {
+        change: Arc<AtomicBool>,
+        inner: crate::source::TestPattern,
+    }
+
+    impl FrameSource for ChangesOnce {
+        fn size(&self) -> (u16, u16) {
+            self.inner.size()
+        }
+        fn advance(&mut self) -> bool {
+            self.change.swap(false, Ordering::SeqCst) && self.inner.advance()
+        }
+        fn frame(&self) -> &crate::source::Frame {
+            self.inner.frame()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_between_update_requests_is_sent_with_the_next_one() {
+        let change = Arc::new(AtomicBool::new(true));
+        let mut cfg = test_config();
+        let source_change = change.clone();
+        cfg.frame_source = Arc::new(move || {
+            Ok(Box::new(ChangesOnce {
+                change: source_change.clone(),
+                inner: crate::source::TestPattern::new(64, 48),
+            }))
+        });
+        let (mut client, _server) = start(cfg).await.unwrap();
+        // The session captures the only change while the viewer has asked for nothing.
+        wait_until("the change", || !change.load(Ordering::SeqCst)).await;
+        tokio::time::sleep(FRAME_INTERVAL * 2).await;
+
+        let incremental = [3, 1, 0, 0, 0, 0, 0, 64, 0, 48];
+        client.write_all(&incremental).await.unwrap();
+        let header = read_msg(&mut client, 16).await;
+        assert_eq!(header, [0, 0, 0, 1, 0, 0, 0, 0, 0, 64, 0, 48, 0, 0, 0, 0]);
+        read_msg(&mut client, 64 * 48 * 4).await;
+
+        // It is sent once: another request waits for another change.
+        client.write_all(&incremental).await.unwrap();
+        let mut byte = [0];
+        let quiet = tokio::time::timeout(FRAME_INTERVAL * 6, client.read(&mut byte)).await;
+        assert!(quiet.is_err(), "unexpected update");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1475,10 +1554,15 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn no_cursor_source_before_auth() {
+    async fn no_frame_or_cursor_source_before_auth() {
         let log = Arc::new(Log::default());
         let mut cfg = test_config();
         cfg.display = Some(Arc::new(FakeDisplay(log.clone())));
+        let frame_log = log.clone();
+        cfg.frame_source = Arc::new(move || {
+            frame_log.push("frames".into());
+            Ok(Box::new(crate::source::TestPattern::new(64, 48)))
+        });
         let cursor_log = log.clone();
         cfg.cursor_source = Arc::new(move || {
             cursor_log.push("cursor".into());
@@ -1486,16 +1570,22 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let cfg = Arc::new(cfg);
+        let server_cfg = cfg.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            run(stream, Arc::new(cfg), 7).await
+            run(stream, server_cfg, 7).await
         });
         let mut client = TcpStream::connect(addr).await.unwrap();
         assert_eq!(drive_client(&mut client, "wes", "nope").await.unwrap(), 1);
         assert!(server.await.unwrap().is_err());
-        assert!(!log.has("cursor"));
-        assert!(!log.has("start 7"));
-        assert!(!log.has("restore 7"));
+        assert!(log.0.lock().unwrap().is_empty(), "{:?}", log.0.lock());
+
+        let (client, server) = start(cfg).await.unwrap();
+        wait_until("display start", || log.has("start 7")).await;
+        assert_eq!(*log.0.lock().unwrap(), ["frames", "cursor", "start 7"]);
+        drop(client);
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

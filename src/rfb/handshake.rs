@@ -52,15 +52,8 @@ pub struct Session {
     pub client_flags: u8,
 }
 
-pub async fn run<S>(
-    stream: &mut S,
-    auth: &AuthConfig,
-    width: u16,
-    height: u16,
-    pixel_format: &PixelFormat,
-    name: &str,
-    server_cmds: &[u8],
-) -> Result<Option<Session>>
+/// Runs the handshake through ClientInit. `None` means the client was turned away.
+pub async fn authenticate<S>(stream: &mut S, auth: &AuthConfig) -> Result<Option<Session>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -116,7 +109,27 @@ where
         client_flags = format_args!("{client_flags:#04x}"),
         "ClientInit"
     );
-    let apple = client_flags & CLIENT_FLAG_APPLE != 0;
+    Ok(Some(Session {
+        username,
+        session_key,
+        client_flags,
+    }))
+}
+
+/// Sends ServerInit, which ends the handshake.
+pub async fn initialize<S>(
+    stream: &mut S,
+    session: &Session,
+    width: u16,
+    height: u16,
+    pixel_format: &PixelFormat,
+    name: &str,
+    server_cmds: &[u8],
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let apple = session.client_flags & CLIENT_FLAG_APPLE != 0;
     stream
         .write_all(&server_init(
             width,
@@ -129,12 +142,7 @@ where
         .await?;
     stream.flush().await?;
     debug!(width, height, apple, "sent ServerInit");
-
-    Ok(Some(Session {
-        username,
-        session_key,
-        client_flags,
-    }))
+    Ok(())
 }
 
 async fn dh_auth<S>(stream: &mut S, auth: &dyn Authenticator) -> Result<(String, [u8; 16])>
@@ -389,6 +397,18 @@ pub(crate) mod tests {
         assert!(u32::from_be_bytes(si[20..24].try_into().unwrap()) < 1025);
     }
 
+    async fn run<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut S,
+        auth: &AuthConfig,
+    ) -> Result<Option<Session>> {
+        let session = authenticate(stream, auth).await?;
+        if let Some(session) = &session {
+            let pf = &PixelFormat::NATIVE;
+            initialize(stream, session, 640, 480, pf, "test", BASE_CLIENT_MESSAGES).await?;
+        }
+        Ok(session)
+    }
+
     pub(crate) async fn drive_client<S: AsyncRead + AsyncWrite + Unpin>(
         client: &mut S,
         user: &str,
@@ -417,18 +437,7 @@ pub(crate) mod tests {
     async fn full_handshake_success() {
         let (mut client, mut server) = tokio::io::duplex(4096);
         let auth = dh_config();
-        let srv = tokio::spawn(async move {
-            run(
-                &mut server,
-                &auth,
-                640,
-                480,
-                &PixelFormat::NATIVE,
-                "test",
-                BASE_CLIENT_MESSAGES,
-            )
-            .await
-        });
+        let srv = tokio::spawn(async move { run(&mut server, &auth).await });
         assert_eq!(drive_client(&mut client, "wes", "pw").await.unwrap(), 0);
         client
             .write_u8(CLIENT_FLAG_APPLE | CLIENT_FLAG_SHARED)
@@ -445,18 +454,7 @@ pub(crate) mod tests {
     async fn full_handshake_bad_password() {
         let (mut client, mut server) = tokio::io::duplex(4096);
         let auth = dh_config();
-        let srv = tokio::spawn(async move {
-            run(
-                &mut server,
-                &auth,
-                640,
-                480,
-                &PixelFormat::NATIVE,
-                "test",
-                BASE_CLIENT_MESSAGES,
-            )
-            .await
-        });
+        let srv = tokio::spawn(async move { run(&mut server, &auth).await });
         assert_eq!(drive_client(&mut client, "wes", "nope").await.unwrap(), 1);
         let len = client.read_u32().await.unwrap() as usize;
         let mut reason = vec![0u8; len];
@@ -469,18 +467,7 @@ pub(crate) mod tests {
     async fn legacy_client_rejected() {
         let (mut client, mut server) = tokio::io::duplex(4096);
         let auth = dh_config();
-        let srv = tokio::spawn(async move {
-            run(
-                &mut server,
-                &auth,
-                640,
-                480,
-                &PixelFormat::NATIVE,
-                "test",
-                BASE_CLIENT_MESSAGES,
-            )
-            .await
-        });
+        let srv = tokio::spawn(async move { run(&mut server, &auth).await });
         let mut v = [0u8; 12];
         client.read_exact(&mut v).await.unwrap();
         client.write_all(b"RFB 003.003\n").await.unwrap();
@@ -557,18 +544,7 @@ pub(crate) mod tests {
     async fn srp_handshake_success() {
         let (mut client, mut server) = tokio::io::duplex(4096);
         let auth = both_config();
-        let srv = tokio::spawn(async move {
-            run(
-                &mut server,
-                &auth,
-                640,
-                480,
-                &PixelFormat::NATIVE,
-                "test",
-                BASE_CLIENT_MESSAGES,
-            )
-            .await
-        });
+        let srv = tokio::spawn(async move { run(&mut server, &auth).await });
         assert_eq!(srp_client(&mut client, "wes", "pw").await.unwrap(), 0);
         client.write_u8(CLIENT_FLAG_APPLE).await.unwrap();
         let mut init = [0u8; 24 + 22 + 4];
@@ -582,18 +558,7 @@ pub(crate) mod tests {
         for (user, pass) in [("wes", "nope"), ("bob", "pw"), ("bob", "")] {
             let (mut client, mut server) = tokio::io::duplex(4096);
             let auth = both_config();
-            let srv = tokio::spawn(async move {
-                run(
-                    &mut server,
-                    &auth,
-                    640,
-                    480,
-                    &PixelFormat::NATIVE,
-                    "test",
-                    BASE_CLIENT_MESSAGES,
-                )
-                .await
-            });
+            let srv = tokio::spawn(async move { run(&mut server, &auth).await });
             assert_eq!(srp_client(&mut client, user, pass).await.unwrap(), 1);
             assert!(srv.await.unwrap().is_err());
         }
@@ -612,18 +577,7 @@ pub(crate) mod tests {
         for a in forged {
             let (mut client, mut server) = tokio::io::duplex(4096);
             let auth = both_config();
-            let srv = tokio::spawn(async move {
-                run(
-                    &mut server,
-                    &auth,
-                    640,
-                    480,
-                    &PixelFormat::NATIVE,
-                    "test",
-                    BASE_CLIENT_MESSAGES,
-                )
-                .await
-            });
+            let srv = tokio::spawn(async move { run(&mut server, &auth).await });
             client.read_exact(&mut [0u8; 12]).await.unwrap();
             client.write_all(b"RFB 003.889\n").await.unwrap();
             client.read_exact(&mut [0u8; 3]).await.unwrap();
